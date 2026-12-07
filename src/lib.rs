@@ -81,6 +81,11 @@ mod write_buffer;
 
 pub use embassy_crypto;
 pub use extensions::extension_data::signature_algorithms::SignatureScheme;
+// The owned certificate type lives in the private `handshake` module and is not
+// reachable via `config::*` (which only re-exports the borrowed `CertificateRef`/
+// `CertificateEntryRef` and the config `Certificate` enum). Expose it for external
+// `TlsVerifier` implementors that need to own a parsed server cert.
+pub use handshake::certificate::Certificate as OwnedCertificate;
 pub use handshake::certificate_verify::CertificateVerify;
 
 #[cfg(feature = "webpki")]
@@ -93,6 +98,7 @@ pub mod pki;
 
 mod asynch;
 pub use asynch::*;
+pub mod nonblocking;
 
 pub use flush_policy::*;
 
@@ -134,6 +140,7 @@ pub enum TlsError {
     EncodeError,
     DecodeError,
     Io(embedded_io::ErrorKind),
+    WouldBlock,
 }
 
 impl embedded_io::Error for TlsError {
