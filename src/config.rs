@@ -230,7 +230,7 @@ pub enum PrivateKey {
     ///
     /// Use this when the private key never leaves its hardware — an HSM, TPM or
     /// secure element — and so cannot be represented by the variants above.
-    External(&'static dyn SigningKey),
+    External(&'static (dyn SigningKey + Sync)),
 }
 
 impl PrivateKey {
