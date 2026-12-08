@@ -2,6 +2,9 @@
 //!
 //! Each algorithm uses only embassy-crypto, `rsa` and `rustls-pki-types`, so that it can move
 //! to a crate of its own.
+//!
+//! [`CertVerifier`](super::CertVerifier) checks signatures with them. They are public for
+//! verifiers that call rustls-webpki themselves, for example to trust more than one root.
 
 use pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm, alg_id};
 
@@ -9,8 +12,9 @@ use pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgo
 /// `subjectPublicKey`.
 type Verify = fn(&[u8], &[u8], &[u8]) -> Result<(), InvalidSignature>;
 
+/// A signature algorithm for rustls-webpki: a kind of public key and the signatures it checks.
 #[derive(Debug)]
-pub(super) struct Algorithm {
+pub struct Algorithm {
     public_key: AlgorithmIdentifier,
     signature: AlgorithmIdentifier,
     verify: Verify,
@@ -38,8 +42,10 @@ impl SignatureVerificationAlgorithm for Algorithm {
 // Only the pairings TLS 1.3 names, ecdsa_secp256r1_sha256 and ecdsa_secp384r1_sha384, which
 // are the ones the client advertises. P-256 with SHA-384 would make every firmware with
 // `p256` link a SHA-384 driver.
+
+/// ECDSA with a P-256 key and SHA-256.
 #[cfg(feature = "p256")]
-pub(super) static ECDSA_P256_SHA256: Algorithm = Algorithm {
+pub static ECDSA_P256_SHA256: Algorithm = Algorithm {
     public_key: alg_id::ECDSA_P256,
     signature: alg_id::ECDSA_SHA256,
     verify: |key, message, signature| {
@@ -47,8 +53,9 @@ pub(super) static ECDSA_P256_SHA256: Algorithm = Algorithm {
     },
 };
 
+/// ECDSA with a P-384 key and SHA-384.
 #[cfg(feature = "p384")]
-pub(super) static ECDSA_P384_SHA384: Algorithm = Algorithm {
+pub static ECDSA_P384_SHA384: Algorithm = Algorithm {
     public_key: alg_id::ECDSA_P384,
     signature: alg_id::ECDSA_SHA384,
     verify: |key, message, signature| {
@@ -56,8 +63,9 @@ pub(super) static ECDSA_P384_SHA384: Algorithm = Algorithm {
     },
 };
 
+/// Ed25519.
 #[cfg(feature = "ed25519")]
-pub(super) static ED25519: Algorithm = Algorithm {
+pub static ED25519: Algorithm = Algorithm {
     public_key: alg_id::ED25519,
     signature: alg_id::ED25519,
     verify: |key, message, signature| {
@@ -65,22 +73,25 @@ pub(super) static ED25519: Algorithm = Algorithm {
     },
 };
 
+/// RSASSA-PKCS1-v1_5 with SHA-256.
 #[cfg(feature = "rsa")]
-pub(super) static RSA_PKCS1_SHA256: Algorithm = Algorithm {
+pub static RSA_PKCS1_SHA256: Algorithm = Algorithm {
     public_key: alg_id::RSA_ENCRYPTION,
     signature: alg_id::RSA_PKCS1_SHA256,
     verify: rsa_pkcs1::<rsa::sha2::Sha256>,
 };
 
+/// RSASSA-PKCS1-v1_5 with SHA-384.
 #[cfg(feature = "rsa")]
-pub(super) static RSA_PKCS1_SHA384: Algorithm = Algorithm {
+pub static RSA_PKCS1_SHA384: Algorithm = Algorithm {
     public_key: alg_id::RSA_ENCRYPTION,
     signature: alg_id::RSA_PKCS1_SHA384,
     verify: rsa_pkcs1::<rsa::sha2::Sha384>,
 };
 
+/// RSASSA-PKCS1-v1_5 with SHA-512.
 #[cfg(feature = "rsa")]
-pub(super) static RSA_PKCS1_SHA512: Algorithm = Algorithm {
+pub static RSA_PKCS1_SHA512: Algorithm = Algorithm {
     public_key: alg_id::RSA_ENCRYPTION,
     signature: alg_id::RSA_PKCS1_SHA512,
     verify: rsa_pkcs1::<rsa::sha2::Sha512>,
@@ -88,29 +99,33 @@ pub(super) static RSA_PKCS1_SHA512: Algorithm = Algorithm {
 
 // TLS 1.3's rsa_pss_rsae schemes sign with an rsaEncryption key, so the public key
 // identifier is RSA_ENCRYPTION, not the RSASSA-PSS one.
+
+/// RSASSA-PSS with SHA-256, for an `rsaEncryption` key.
 #[cfg(feature = "rsa")]
-pub(super) static RSA_PSS_SHA256: Algorithm = Algorithm {
+pub static RSA_PSS_SHA256: Algorithm = Algorithm {
     public_key: alg_id::RSA_ENCRYPTION,
     signature: alg_id::RSA_PSS_SHA256,
     verify: rsa_pss::<rsa::sha2::Sha256>,
 };
 
+/// RSASSA-PSS with SHA-384, for an `rsaEncryption` key.
 #[cfg(feature = "rsa")]
-pub(super) static RSA_PSS_SHA384: Algorithm = Algorithm {
+pub static RSA_PSS_SHA384: Algorithm = Algorithm {
     public_key: alg_id::RSA_ENCRYPTION,
     signature: alg_id::RSA_PSS_SHA384,
     verify: rsa_pss::<rsa::sha2::Sha384>,
 };
 
+/// RSASSA-PSS with SHA-512, for an `rsaEncryption` key.
 #[cfg(feature = "rsa")]
-pub(super) static RSA_PSS_SHA512: Algorithm = Algorithm {
+pub static RSA_PSS_SHA512: Algorithm = Algorithm {
     public_key: alg_id::RSA_ENCRYPTION,
     signature: alg_id::RSA_PSS_SHA512,
     verify: rsa_pss::<rsa::sha2::Sha512>,
 };
 
 /// Every algorithm the enabled features provide, for certificate signatures.
-pub(super) static ALL: &[&dyn SignatureVerificationAlgorithm] = &[
+pub static ALL: &[&dyn SignatureVerificationAlgorithm] = &[
     #[cfg(feature = "p256")]
     &ECDSA_P256_SHA256,
     #[cfg(feature = "p384")]

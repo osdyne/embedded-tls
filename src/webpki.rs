@@ -24,7 +24,7 @@ use core::time::Duration;
 use defmt::Debug2Format;
 use pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm, UnixTime};
 
-mod algorithms;
+pub mod algorithms;
 
 /// Verifies the server's certificate chain with rustls-webpki.
 ///
