@@ -432,3 +432,54 @@ fn test_nonblocking_client_cert() {
         .expect("error closing session data");
     buf.try_transmit(&mut stream);
 }
+
+/// Records injected into the TCP stream by someone without the keys are refused, not taken as
+/// the server's: a `close_notify`, and a NewSessionTicket after the handshake.
+#[test]
+fn test_nonblocking_unprotected_records_are_refused() {
+    use embedded_tls::nonblocking::*;
+
+    let addr = setup();
+    let injected: [&[u8]; 2] = [
+        &[0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00],
+        &[
+            0x16, 0x03, 0x03, 0x00, 0x12, 0x04, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x3c, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        ],
+    ];
+    for record in injected {
+        let mut stream = TcpStream::connect(addr).expect("error connecting to server");
+        let mut buf = Buffer::new();
+        let config = TlsConfig::new().with_server_name("localhost");
+        let mut context = TlsContext::new(&config, InsecureNoVerify);
+        let mut tls: TlsConnection<Aes128GcmSha256> = TlsConnection::new();
+        while !tls.opened {
+            buf.retry_blocking(&mut tls, &mut stream, |tls, workbuf| {
+                tls.continue_open(&mut context, workbuf)
+            })
+            .expect("TLS open failed");
+        }
+
+        // A round trip, so that nothing the server sent is left in the receive buffer.
+        buf.retry_blocking(&mut tls, &mut stream, |tls, workbuf| {
+            tls.write(b"ping", workbuf)
+        })
+        .expect("error writing data");
+        buf.retry_blocking(&mut tls, &mut stream, |tls, workbuf| tls.flush(workbuf))
+            .expect("error flushing data");
+        let mut rx_buf = [0; 4096];
+        let sz = buf
+            .retry_blocking(&mut tls, &mut stream, |tls, workbuf| {
+                tls.read(workbuf, &mut rx_buf)
+            })
+            .expect("error reading data");
+        assert_eq!(b"ping", &rx_buf[..sz]);
+
+        let end = buf.receive_buffer_wptr + record.len();
+        buf.receive_buffer[buf.receive_buffer_wptr..end].copy_from_slice(record);
+        buf.receive_buffer_wptr = end;
+        let result = buf.call_tls(&mut tls, |tls, workbuf| tls.decrypt_pending(workbuf));
+        assert!(matches!(result, Err(TlsError::InvalidRecord)), "{result:?}");
+        assert!(tls.opened);
+    }
+}

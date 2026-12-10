@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A handshake message from the server after the handshake, other than NewSessionTicket, returns `TlsError::InvalidHandshake` rather than panicking.
 - A protected record without a content type returns `TlsError::InvalidRecord` rather than panicking.
 - In non-blocking mode, sealing a record needs room only for the content type and the tag. A record that does not fit after it started returns `TlsError::InsufficientSpace` rather than panicking.
+- Fix the client accepting unprotected records after the ServerHello. Only ChangeCipherSpec may be unprotected; any other record returns `TlsError::InvalidRecord`.
 
 ## 0.19.0 - 2026-06-01
 

@@ -90,9 +90,16 @@ where
             _ => return Err(TlsError::Unimplemented),
         }
         key_schedule.increment_counter();
-    } else {
-        trace!("Not decrypting: content_type = {:?}", record.content_type());
+    } else if let ServerRecord::ChangeCipherSpec(_) = record {
+        // After the ServerHello, the only record the server may send unprotected (RFC 8446,
+        // section 5). The caller decides whether it still accepts one.
         cb(key_schedule, record)?;
+    } else {
+        warn!(
+            "Unprotected record: content_type = {:?}",
+            record.content_type()
+        );
+        return Err(TlsError::InvalidRecord);
     }
     Ok(())
 }
@@ -768,8 +775,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SignatureScheme;
-    use crate::config::{Aes128GcmSha256, CertificateVerifyRef, InsecureNoVerify};
+    use crate::change_cipher_spec::ChangeCipherSpec;
+    use crate::config::{Aes128GcmSha256, InsecureNoVerify};
+    use crate::handshake::HandshakeType;
     #[cfg(not(any(feature = "x25519", feature = "mlkem")))]
     use crate::handshake::server_hello::ServerHello;
     use crate::record::RecordHeader;
@@ -821,30 +829,79 @@ mod tests {
         }
     }
 
-    fn finished(key_schedule: &mut KeySchedule<Suite>) -> ServerRecord<'static, Suite> {
-        let finished = key_schedule.read_state().server_finished().unwrap();
-        assert!(
-            key_schedule
-                .read_state()
-                .verify_server_finished(&finished)
-                .unwrap()
+    #[test]
+    fn an_unprotected_close_notify_is_refused() {
+        let (_, mut key_schedule) = after_server_hello();
+        let alert = Alert::new(AlertLevel::Warning, AlertDescription::CloseNotify);
+        let result = decrypt_record(
+            key_schedule.read_state(),
+            ServerRecord::Alert(alert),
+            |_, _| Ok(()),
         );
-        ServerRecord::Handshake(ServerHandshake::Finished(finished))
+        assert!(matches!(result, Err(TlsError::InvalidRecord)), "{result:?}");
     }
 
-    fn certificate() -> ServerRecord<'static, Suite> {
-        ServerRecord::Handshake(ServerHandshake::Certificate(CertificateRef::with_context(
-            &[],
-        )))
+    #[test]
+    fn an_unprotected_finished_is_refused() {
+        let (mut handshake, mut key_schedule) = after_server_hello();
+        handshake.server_auth = ServerAuth::Signed;
+        let finished = key_schedule.read_state().server_finished().unwrap();
+        let result = process_server_verify(
+            &mut handshake,
+            &mut key_schedule,
+            &mut InsecureNoVerify,
+            ServerRecord::Handshake(ServerHandshake::Finished(finished)),
+        );
+        assert!(matches!(result, Err(TlsError::InvalidRecord)), "{result:?}");
+    }
+
+    #[test]
+    fn an_unprotected_change_cipher_spec_is_ignored_during_the_handshake() {
+        let (mut handshake, mut key_schedule) = after_server_hello();
+        let result = process_server_verify(
+            &mut handshake,
+            &mut key_schedule,
+            &mut InsecureNoVerify,
+            ServerRecord::ChangeCipherSpec(ChangeCipherSpec::new()),
+        );
+        assert!(matches!(result, Ok(State::ServerVerify)), "{result:?}");
+    }
+
+    /// A handshake message, protected as the server sends it.
+    fn handshake_message(
+        key_schedule: &mut KeySchedule<Suite>,
+        message_type: HandshakeType,
+        body: &[u8],
+    ) -> ServerRecord<'static, Suite> {
+        let [_, len @ ..] = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let mut inner = std::vec![message_type as u8];
+        inner.extend_from_slice(&len);
+        inner.extend_from_slice(body);
+        inner.push(ContentType::Handshake as u8);
+        protected(key_schedule, &inner)
+    }
+
+    fn finished(key_schedule: &mut KeySchedule<Suite>) -> ServerRecord<'static, Suite> {
+        let finished = key_schedule.read_state().server_finished().unwrap();
+        handshake_message(
+            key_schedule,
+            HandshakeType::Finished,
+            finished.verify.as_ref(),
+        )
+    }
+
+    /// A `Certificate` without a request context and without certificates.
+    fn certificate(key_schedule: &mut KeySchedule<Suite>) -> ServerRecord<'static, Suite> {
+        handshake_message(key_schedule, HandshakeType::Certificate, &[0, 0, 0, 0])
     }
 
     /// A `CertificateVerify` with a made-up signature. `InsecureNoVerify` accepts any signature, so
     /// the tests that use it check only the order of the messages.
-    fn certificate_verify() -> ServerRecord<'static, Suite> {
-        ServerRecord::Handshake(ServerHandshake::CertificateVerify(CertificateVerifyRef {
-            signature_scheme: SignatureScheme::EcdsaSecp256r1Sha256,
-            signature: &[1; 64],
-        }))
+    fn certificate_verify(key_schedule: &mut KeySchedule<Suite>) -> ServerRecord<'static, Suite> {
+        // ecdsa_secp256r1_sha256, and the length of the signature.
+        let mut body = std::vec![0x04, 0x03, 0x00, 64];
+        body.extend_from_slice(&[1; 64]);
+        handshake_message(key_schedule, HandshakeType::CertificateVerify, &body)
     }
 
     #[test]
@@ -866,7 +923,8 @@ mod tests {
     #[test]
     fn certificate_then_certificate_verify_then_finished_is_accepted() {
         let (mut handshake, mut key_schedule) = after_server_hello();
-        for record in [certificate(), certificate_verify()] {
+        for record in [certificate, certificate_verify] {
+            let record = record(&mut key_schedule);
             let result = process_server_verify(
                 &mut handshake,
                 &mut key_schedule,
@@ -889,11 +947,12 @@ mod tests {
     fn a_certificate_after_a_selected_psk_is_refused() {
         let (mut handshake, mut key_schedule) = after_server_hello();
         handshake.server_auth = ServerAuth::Psk;
+        let record = certificate(&mut key_schedule);
         let result = process_server_verify(
             &mut handshake,
             &mut key_schedule,
             &mut InsecureNoVerify,
-            certificate(),
+            record,
         );
         assert!(
             matches!(result, Err(TlsError::InvalidHandshake)),
@@ -950,11 +1009,12 @@ mod tests {
     fn certificate_verify_after_a_certificate_authenticates_the_server() {
         let (mut handshake, mut key_schedule) = after_server_hello();
         handshake.server_auth = ServerAuth::Certificate;
+        let record = certificate_verify(&mut key_schedule);
         let result = process_server_verify(
             &mut handshake,
             &mut key_schedule,
             &mut InsecureNoVerify,
-            certificate_verify(),
+            record,
         );
         assert!(matches!(result, Ok(State::ServerVerify)), "{result:?}");
         assert_eq!(handshake.server_auth, ServerAuth::Signed);
@@ -1046,11 +1106,12 @@ mod tests {
     #[test]
     fn certificate_verify_without_a_certificate_is_refused() {
         let (mut handshake, mut key_schedule) = after_server_hello();
+        let record = certificate_verify(&mut key_schedule);
         let result = process_server_verify(
             &mut handshake,
             &mut key_schedule,
             &mut InsecureNoVerify,
-            certificate_verify(),
+            record,
         );
         assert!(
             matches!(result, Err(TlsError::InvalidHandshake)),
