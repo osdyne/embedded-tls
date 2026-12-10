@@ -3,6 +3,7 @@ use crate::{
     buffer::CryptoBuffer,
     config::{TLS_RECORD_OVERHEAD, TlsCipherSuite},
     connection::encrypt,
+    crypto::TAG_LEN,
     key_schedule::{ReadKeySchedule, WriteKeySchedule},
     record::{ClientRecord, ClientRecordHeader},
 };
@@ -347,17 +348,26 @@ where
 
     // Verify invariant.
     assert!(buffer.len() >= info.record_offset + info.pos);
-    assert!(TLS_RECORD_OVERHEAD >= HEADER_SIZE);
+
+    let Some(header) = info.current_header else {
+        return Err(TlsError::InternalError);
+    };
 
     // See if there is insufficient space in the buffer to close the record.
     // Outside of a non-blocking context, this cannot happen since `::new`
     // verifies that the buffer space is large enough to fit at least some
     // data, and `append` ensures that enough space is left at the end.
-    if buffer.len() - info.record_offset - info.pos < (TLS_RECORD_OVERHEAD - HEADER_SIZE) {
+    // Sealing appends the content type and the tag to an encrypted record.
+    let needed = if header.is_encrypted() {
+        1 + TAG_LEN
+    } else {
+        0
+    };
+    if buffer.len() - info.record_offset - info.pos < needed {
         return Err(TlsError::WouldBlock);
     }
 
-    let header = info.current_header.take().unwrap();
+    info.current_header = None;
     with_buffer(buffer, info, |mut buf| {
         if !header.is_encrypted() {
             return Ok(buf);
@@ -415,10 +425,6 @@ where
     // In a non-blocking context, starting a record could fail due to insufficient buffer space.
     start_record(buffer, info, record.header())?;
 
-    // FIXME: these records can be longer than what we have reserved.
-    // At this point, we are committed - we can't bail out with
-    // `TlsError::WouldBlock` if the buffer is too small.
-
     with_buffer(buffer, info, |buf| {
         let mut buf = buf.forward();
         record.encode_payload(&mut buf)?;
@@ -430,8 +436,11 @@ where
         record.finish_record(&mut buf, transcript, write_key_schedule)?;
         Ok(buf.rewind())
     })?;
-    close_record(buffer, info, write_key_schedule)
-        .inspect_err(|e| assert!(!matches!(e, TlsError::WouldBlock)))
+    // The record is in the transcript already, so it cannot be retried once there is room.
+    close_record(buffer, info, write_key_schedule).map_err(|e| match e {
+        TlsError::WouldBlock => TlsError::InsufficientSpace,
+        e => e,
+    })
 }
 
 #[cfg(test)]
@@ -440,8 +449,10 @@ mod nonblocking_test {
     use crate::Aes128GcmSha256;
     use crate::TlsError;
     use crate::config::TLS_RECORD_OVERHEAD;
+    use crate::handshake::ClientHandshake;
+    use crate::handshake::certificate::{CertificateEntryRef, CertificateRef};
     use crate::key_schedule::KeySchedule;
-    use crate::record::ClientRecordHeader;
+    use crate::record::{ClientRecord, ClientRecordHeader};
 
     #[test]
     fn empty_info_has_no_pending_bytes() {
@@ -536,6 +547,61 @@ mod nonblocking_test {
         assert!(
             wb.into_info().0 > 0,
             "non-blocking mode must retain the record"
+        );
+    }
+
+    fn handshake_keys() -> KeySchedule<Aes128GcmSha256> {
+        let mut key_schedule = KeySchedule::new();
+        key_schedule.initialize_early_secret(None).unwrap();
+        key_schedule.initialize_handshake_secret(&[7; 32]).unwrap();
+        key_schedule
+    }
+
+    #[test]
+    fn close_notify_is_written_whenever_a_record_can_start() {
+        let mut key_schedule = handshake_keys();
+        for free in TLS_RECORD_OVERHEAD - 2..TLS_RECORD_OVERHEAD + 4 {
+            let mut buffer = std::vec![0; free];
+            let mut wb = WriteBuffer::from_info(&mut buffer, WriteBufferInfo::empty());
+            let (write, read) = key_schedule.as_split();
+            let result = wb.write_record(&ClientRecord::close_notify(true), write, Some(read));
+            if free < TLS_RECORD_OVERHEAD {
+                assert!(
+                    matches!(result, Err(TlsError::WouldBlock)),
+                    "{free}: {result:?}"
+                );
+            } else {
+                assert!(result.is_ok(), "{free}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_that_does_not_fit_after_it_started_is_an_error() {
+        let mut key_schedule = handshake_keys();
+        let der = [0; 100];
+        let mut certificate = CertificateRef::with_context(&[]);
+        certificate.add(CertificateEntryRef::X509(&der)).unwrap();
+        let record = ClientRecord::Handshake(ClientHandshake::ClientCert(certificate), true);
+        let mut write = |free: usize| {
+            let mut buffer = std::vec![0; free];
+            let mut wb = WriteBuffer::from_info(&mut buffer, WriteBufferInfo::empty());
+            let (write, read) = key_schedule.as_split();
+            wb.write_record(&record, write, Some(read)).map(<[u8]>::len)
+        };
+
+        // The header, the payload, the content type and the tag.
+        let len = write(1024).unwrap();
+        assert!(len > TLS_RECORD_OVERHEAD, "{len}");
+        let result = write(len);
+        assert!(
+            matches!(result, Ok(written) if written == len),
+            "{result:?}"
+        );
+        let result = write(len - 1);
+        assert!(
+            matches!(result, Err(TlsError::InsufficientSpace)),
+            "{result:?}"
         );
     }
 }

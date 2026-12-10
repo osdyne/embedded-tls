@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Renamed `NoVerify` to `InsecureNoVerify`. `NoVerify` remains as a deprecated alias.
 - A handshake message from the server after the handshake, other than NewSessionTicket, returns `TlsError::InvalidHandshake` rather than panicking.
 - A protected record without a content type returns `TlsError::InvalidRecord` rather than panicking.
+- In non-blocking mode, sealing a record needs room only for the content type and the tag. A record that does not fit after it started returns `TlsError::InsufficientSpace` rather than panicking.
 
 ## 0.19.0 - 2026-06-01
 
