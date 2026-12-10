@@ -57,22 +57,18 @@ where
         crypto.decrypt(&nonce, header.data(), ciphertext, tag)?;
         app_data.truncate(ciphertext_len);
 
-        let padding = app_data
-            .as_slice()
+        // The content type is the last non-zero byte, before the padding. A record without one is
+        // invalid (RFC 8446, section 5.4).
+        let slice = app_data.as_slice();
+        let type_index = slice
             .iter()
-            .enumerate()
-            .rfind(|(_, b)| **b != 0);
-        if let Some((index, _)) = padding {
-            app_data.truncate(index + 1);
-        };
-
-        let content_type =
-            ContentType::of(*app_data.as_slice().last().unwrap()).ok_or(TlsError::InvalidRecord)?;
+            .rposition(|b| *b != 0)
+            .ok_or(TlsError::InvalidRecord)?;
+        let content_type = ContentType::of(slice[type_index]).ok_or(TlsError::InvalidRecord)?;
 
         trace!("Decrypting: content type = {:?}", content_type);
 
-        // Remove the content type
-        app_data.truncate(app_data.len() - 1);
+        app_data.truncate(type_index);
 
         let mut buf = ParseBuffer::new(app_data.as_slice());
         match content_type {
@@ -776,6 +772,7 @@ mod tests {
     use crate::config::{Aes128GcmSha256, CertificateVerifyRef, InsecureNoVerify};
     #[cfg(not(any(feature = "x25519", feature = "mlkem")))]
     use crate::handshake::server_hello::ServerHello;
+    use crate::record::RecordHeader;
 
     type Suite = Aes128GcmSha256;
 
@@ -786,6 +783,42 @@ mod tests {
         key_schedule.initialize_early_secret(None).unwrap();
         key_schedule.initialize_handshake_secret(&[7; 32]).unwrap();
         (Handshake::new(), key_schedule)
+    }
+
+    /// `inner`, the content of a record followed by its content type, protected with the
+    /// server's current traffic key as the server sends it.
+    fn protected(
+        key_schedule: &mut KeySchedule<Suite>,
+        inner: &[u8],
+    ) -> ServerRecord<'static, Suite> {
+        let read = key_schedule.read_state();
+        let len = inner.len() + TAG_LEN;
+        let [upper, lower] = u16::try_from(len).unwrap().to_be_bytes();
+        let header = [ContentType::ApplicationData as u8, 0x03, 0x03, upper, lower];
+        let data = std::vec![0; len].leak();
+        let (plaintext, tag) = data.split_at_mut(inner.len());
+        plaintext.copy_from_slice(inner);
+        let cipher = <<Suite as TlsCipherSuite>::Cipher as TlsAead>::new(read.get_key().unwrap());
+        let nonce = read.get_nonce().unwrap();
+        tag.copy_from_slice(&cipher.encrypt(&nonce, &header, plaintext).unwrap());
+        ServerRecord::ApplicationData(ApplicationData::new(
+            CryptoBuffer::wrap_with_pos(data, len),
+            RecordHeader::decode(header).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn a_record_without_a_content_type_is_refused() {
+        let (_, mut key_schedule) = after_server_hello();
+        // Nothing, and only padding.
+        for inner in [&[][..], &[0; 3]] {
+            let record = protected(&mut key_schedule, inner);
+            let result = decrypt_record(key_schedule.read_state(), record, |_, _| Ok(()));
+            assert!(
+                matches!(result, Err(TlsError::InvalidRecord)),
+                "{inner:?}: {result:?}"
+            );
+        }
     }
 
     fn finished(key_schedule: &mut KeySchedule<Suite>) -> ServerRecord<'static, Suite> {

@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Renamed `NoClock` to `InsecureIgnoreDates`. `NoClock` remains as a deprecated alias.
 - Renamed `NoVerify` to `InsecureNoVerify`. `NoVerify` remains as a deprecated alias.
 - A handshake message from the server after the handshake, other than NewSessionTicket, returns `TlsError::InvalidHandshake` rather than panicking.
+- A protected record without a content type returns `TlsError::InvalidRecord` rather than panicking.
 
 ## 0.19.0 - 2026-06-01
 
