@@ -61,9 +61,31 @@ impl DecryptedReadHandler<'_> {
                 // by the user.
                 Ok(())
             }
-            ServerRecord::Handshake(_) => {
-                unimplemented!()
-            }
+            ServerRecord::Handshake(_) => Err(TlsError::InvalidHandshake),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Aes128GcmSha256;
+    use crate::handshake::certificate::CertificateRef;
+
+    #[test]
+    fn a_handshake_message_other_than_a_session_ticket_is_refused() {
+        let message = ServerHandshake::Certificate(CertificateRef::with_context(&[]));
+        let mut buffer_info = DecryptedBufferInfo::default();
+        let mut is_open = true;
+        let mut handler = DecryptedReadHandler {
+            source_buffer: core::ptr::null()..core::ptr::null(),
+            buffer_info: &mut buffer_info,
+            is_open: &mut is_open,
+        };
+        let result = handler.handle::<Aes128GcmSha256>(ServerRecord::Handshake(message));
+        assert!(
+            matches!(result, Err(TlsError::InvalidHandshake)),
+            "{result:?}"
+        );
     }
 }
