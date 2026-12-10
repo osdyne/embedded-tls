@@ -180,7 +180,7 @@ impl<'a> WriteBufferBorrow<'a> {
     }
 
     pub fn is_full(&self) -> bool {
-        self.info.record_offset + self.info.pos == self.max_block_size()
+        self.space() == 0
     }
 
     pub fn len(&self) -> usize {
@@ -194,7 +194,9 @@ impl<'a> WriteBufferBorrow<'a> {
     }
 
     pub fn space(&self) -> usize {
-        self.max_block_size() - self.info.record_offset - self.info.pos
+        // `start_record` needs only `TLS_RECORD_OVERHEAD` free, and the header takes part of it.
+        self.max_block_size()
+            .saturating_sub(self.info.record_offset + self.info.pos)
     }
 
     pub fn contains(&self, header: ClientRecordHeader) -> bool {
@@ -573,6 +575,27 @@ mod nonblocking_test {
             } else {
                 assert!(result.is_ok(), "{free}: {result:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_record_started_with_little_room_takes_what_fits() {
+        let mut key_schedule = handshake_keys();
+        for free in TLS_RECORD_OVERHEAD..TLS_RECORD_OVERHEAD + 8 {
+            let mut buffer = std::vec![0; free];
+            let mut wb = WriteBuffer::from_info(&mut buffer, WriteBufferInfo::empty());
+            wb.start_record(ClientRecordHeader::ApplicationData)
+                .unwrap();
+            let header_len = wb.reborrow().len();
+            let appended = wb.append(&[0xAB; 16]);
+            assert_eq!(
+                appended,
+                free.saturating_sub(TLS_RECORD_OVERHEAD + header_len),
+                "{free}"
+            );
+            assert!(wb.is_full(), "{free}");
+            let result = wb.close_record(key_schedule.write_state());
+            assert!(result.is_ok(), "{free}: {result:?}");
         }
     }
 
