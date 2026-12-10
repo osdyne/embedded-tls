@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A protected record without a content type returns `TlsError::InvalidRecord` rather than panicking.
 - In non-blocking mode, sealing a record needs room only for the content type and the tag. A record that does not fit after it started returns `TlsError::InsufficientSpace` rather than panicking.
 - Fix the client accepting unprotected records after the ServerHello. Only ChangeCipherSpec may be unprotected; any other record returns `TlsError::InvalidRecord`.
+- The client ignores the signature schemes it does not know in a CertificateRequest, as RFC 8701 requires, rather than failing the handshake with `TlsError::DecodeError`. OpenSSL 4.1 lists some by default.
 
 ## 0.19.0 - 2026-06-01
 

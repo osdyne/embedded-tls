@@ -145,10 +145,22 @@ pub struct SignatureAlgorithms<const N: usize> {
 impl<const N: usize> SignatureAlgorithms<N> {
     pub fn parse(buf: &mut ParseBuffer) -> Result<Self, ParseError> {
         let data_length = buf.read_u16()? as usize;
+        let mut data = buf.slice(data_length)?;
+        let mut supported_signature_algorithms = Vec::new();
+        // A client ignores the schemes it does not know (RFC 8701, section 4.2). It does not use
+        // the server's list, so the schemes past N are dropped rather than failing the handshake.
+        while !data.is_empty() {
+            match SignatureScheme::parse(&mut data) {
+                Ok(scheme) => {
+                    let _ = supported_signature_algorithms.push(scheme);
+                }
+                Err(ParseError::InvalidData) => {}
+                Err(e) => return Err(e),
+            }
+        }
 
         Ok(Self {
-            supported_signature_algorithms: buf
-                .read_list::<_, N>(data_length, SignatureScheme::parse)?,
+            supported_signature_algorithms,
         })
     }
 
@@ -160,5 +172,42 @@ impl<const N: usize> SignatureAlgorithms<N> {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_schemes_are_skipped() {
+        // ECDSA P-256, SLH-DSA SHA2-128s (unknown), Ed25519
+        let bytes = [0x00, 0x06, 0x04, 0x03, 0x09, 0x11, 0x08, 0x07];
+
+        let algorithms = SignatureAlgorithms::<4>::parse(&mut ParseBuffer::new(&bytes)).unwrap();
+
+        assert_eq!(
+            algorithms.supported_signature_algorithms,
+            [
+                SignatureScheme::EcdsaSecp256r1Sha256,
+                SignatureScheme::Ed25519
+            ]
+        );
+    }
+
+    #[test]
+    fn schemes_past_the_capacity_are_dropped() {
+        // ECDSA P-256, Ed25519, ECDSA P-384
+        let bytes = [0x00, 0x06, 0x04, 0x03, 0x08, 0x07, 0x05, 0x03];
+
+        let algorithms = SignatureAlgorithms::<2>::parse(&mut ParseBuffer::new(&bytes)).unwrap();
+
+        assert_eq!(
+            algorithms.supported_signature_algorithms,
+            [
+                SignatureScheme::EcdsaSecp256r1Sha256,
+                SignatureScheme::Ed25519
+            ]
+        );
     }
 }
