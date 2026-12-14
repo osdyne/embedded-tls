@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix the client accepting unprotected records after the ServerHello. Only ChangeCipherSpec may be unprotected; any other record returns `TlsError::InvalidRecord`.
 - The client ignores the signature schemes it does not know in a CertificateRequest, as RFC 8701 requires, rather than failing the handshake with `TlsError::DecodeError`. OpenSSL 4.1 lists some by default.
 - In non-blocking mode, an `append` or `write` that starts a record with 128 to 132 bytes free no longer panics.
+- A record from the server that is longer than 2^14 + 256 bytes returns the new `TlsError::RecordOverflow` (RFC 8446 section 5.2). In non-blocking mode the reader waited for the rest of such a record, which never arrives when the receive buffer is smaller.
 
 ## 0.19.0 - 2026-06-01
 

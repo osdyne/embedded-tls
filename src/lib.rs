@@ -115,6 +115,8 @@ pub enum TlsError {
     IoError,
     InternalError,
     InvalidRecord,
+    /// A record from the server is longer than the limit.
+    RecordOverflow,
     UnknownContentType,
     InvalidNonceLength,
     InvalidTicketLength,

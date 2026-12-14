@@ -166,7 +166,7 @@ pub async fn read<'m, CipherSuite: TlsCipherSuite>(
         }
         *header_read += read;
     }
-    let header = RecordHeader::decode(*header_buf)?;
+    let header = decode_header(*header_buf)?;
 
     // `advance` is already resumable via `pending`; if it is cancelled,
     // `header_read` stays full so the header is re-decoded on resume.
@@ -203,7 +203,7 @@ pub fn read_blocking<'m, CipherSuite: TlsCipherSuite>(
         }
         *header_read += read;
     }
-    let header = RecordHeader::decode(*header_buf)?;
+    let header = decode_header(*header_buf)?;
 
     advance_blocking(buf, decoded, pending, transport, header.content_length())?;
     let result = consume(
@@ -275,7 +275,7 @@ pub fn read_nonblocking<'m, CipherSuite: TlsCipherSuite>(
 ) -> Result<ServerRecord<'m, CipherSuite>, TlsError> {
     // Ensure that the header is in the buffer.
     ensure_nonblocking(*pending, RecordHeader::LEN)?;
-    let header = RecordHeader::decode(buf[*decoded..][..RecordHeader::LEN].try_into().unwrap())?;
+    let header = decode_header(buf[*decoded..][..RecordHeader::LEN].try_into().unwrap())?;
 
     // Ensure that the full TLS record is present in the buffer.
     ensure_nonblocking(*pending, RecordHeader::LEN + header.content_length())?;
@@ -287,6 +287,25 @@ pub fn read_nonblocking<'m, CipherSuite: TlsCipherSuite>(
         header,
         key_schedule.transcript_hash(),
     )
+}
+
+/// The largest `length` of a record: a protected record is up to 256 bytes longer than its
+/// plaintext fragment of up to 2^14 bytes (RFC 8446, section 5.2).
+const MAX_RECORD_LEN: usize = (1 << 14) + 256;
+
+/// Decodes a record header. A record above the size limit is refused here, before the reader
+/// waits for the rest of it.
+fn decode_header(header: [u8; RecordHeader::LEN]) -> Result<RecordHeader, TlsError> {
+    let header = RecordHeader::decode(header)?;
+    if header.content_length() > MAX_RECORD_LEN {
+        warn!(
+            "Record too long. Length: {} Limit: {}",
+            header.content_length(),
+            MAX_RECORD_LEN
+        );
+        return Err(TlsError::RecordOverflow);
+    }
+    Ok(header)
 }
 
 /// Ensure we have at least `amount` bytes to read, or return
@@ -569,6 +588,45 @@ mod tests {
             assert_eq!(0, reader.decoded);
             assert_eq!(0, reader.pending);
         }
+    }
+
+    /// The result of a non-blocking read when only the header of a record of `length` bytes has
+    /// arrived.
+    fn read_header_only(
+        key_schedule: &mut KeySchedule<Aes128GcmSha256>,
+        length: u16,
+    ) -> Result<(), TlsError> {
+        let [upper, lower] = length.to_be_bytes();
+        let mut buf = [ContentType::ApplicationData as u8, 0x03, 0x03, upper, lower];
+        let mut reader = RecordReader::with_data(&mut buf, 0);
+        reader
+            .read_nonblocking(key_schedule.read_state())
+            .map(|_| ())
+    }
+
+    #[test]
+    fn a_record_above_the_size_limit_is_refused() {
+        let mut key_schedule = KeySchedule::<Aes128GcmSha256>::new();
+        // 2^14 + 256 is the longest record.
+        assert!(matches!(
+            read_header_only(&mut key_schedule, 16640),
+            Err(TlsError::WouldBlock)
+        ));
+        assert!(matches!(
+            read_header_only(&mut key_schedule, 16641),
+            Err(TlsError::RecordOverflow)
+        ));
+    }
+
+    #[test]
+    fn a_blocking_read_refuses_a_record_above_the_size_limit() {
+        // Only the header: the reader must not wait for a body.
+        let mut transport = [ContentType::ApplicationData as u8, 0x03, 0x03, 0x41, 0x01].as_slice();
+        let mut buf = [0; 32];
+        let mut reader = RecordReader::new(&mut buf);
+        let mut key_schedule = KeySchedule::<Aes128GcmSha256>::new();
+        let result = reader.read_blocking(&mut transport, key_schedule.read_state());
+        assert!(matches!(result, Err(TlsError::RecordOverflow)));
     }
 
     // Regression: a resumed body read (entered with `pending` already holding
