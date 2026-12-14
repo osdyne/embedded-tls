@@ -166,7 +166,7 @@ pub async fn read<'m, CipherSuite: TlsCipherSuite>(
         }
         *header_read += read;
     }
-    let header = decode_header(*header_buf)?;
+    let header = decode_header(*header_buf, key_schedule)?;
 
     // `advance` is already resumable via `pending`; if it is cancelled,
     // `header_read` stays full so the header is re-decoded on resume.
@@ -203,7 +203,7 @@ pub fn read_blocking<'m, CipherSuite: TlsCipherSuite>(
         }
         *header_read += read;
     }
-    let header = decode_header(*header_buf)?;
+    let header = decode_header(*header_buf, key_schedule)?;
 
     advance_blocking(buf, decoded, pending, transport, header.content_length())?;
     let result = consume(
@@ -275,7 +275,10 @@ pub fn read_nonblocking<'m, CipherSuite: TlsCipherSuite>(
 ) -> Result<ServerRecord<'m, CipherSuite>, TlsError> {
     // Ensure that the header is in the buffer.
     ensure_nonblocking(*pending, RecordHeader::LEN)?;
-    let header = decode_header(buf[*decoded..][..RecordHeader::LEN].try_into().unwrap())?;
+    let header = decode_header(
+        buf[*decoded..][..RecordHeader::LEN].try_into().unwrap(),
+        key_schedule,
+    )?;
 
     // Ensure that the full TLS record is present in the buffer.
     ensure_nonblocking(*pending, RecordHeader::LEN + header.content_length())?;
@@ -289,19 +292,18 @@ pub fn read_nonblocking<'m, CipherSuite: TlsCipherSuite>(
     )
 }
 
-/// The largest `length` of a record: a protected record is up to 256 bytes longer than its
-/// plaintext fragment of up to 2^14 bytes (RFC 8446, section 5.2).
-const MAX_RECORD_LEN: usize = (1 << 14) + 256;
-
 /// Decodes a record header. A record above the size limit is refused here, before the reader
 /// waits for the rest of it.
-fn decode_header(header: [u8; RecordHeader::LEN]) -> Result<RecordHeader, TlsError> {
+fn decode_header<CipherSuite: TlsCipherSuite>(
+    header: [u8; RecordHeader::LEN],
+    key_schedule: &ReadKeySchedule<CipherSuite>,
+) -> Result<RecordHeader, TlsError> {
     let header = RecordHeader::decode(header)?;
-    if header.content_length() > MAX_RECORD_LEN {
+    if header.content_length() > key_schedule.max_record_len() {
         warn!(
             "Record too long. Length: {} Limit: {}",
             header.content_length(),
-            MAX_RECORD_LEN
+            key_schedule.max_record_len()
         );
         return Err(TlsError::RecordOverflow);
     }
@@ -382,7 +384,10 @@ mod tests {
     use core::convert::Infallible;
 
     use super::*;
-    use crate::{Aes128GcmSha256, content_types::ContentType, key_schedule::KeySchedule};
+    use crate::{
+        Aes128GcmSha256, config::MaxFragmentLength, content_types::ContentType,
+        key_schedule::KeySchedule,
+    };
 
     struct ChunkRead<'a>(&'a [u8], usize);
 
@@ -614,6 +619,22 @@ mod tests {
         ));
         assert!(matches!(
             read_header_only(&mut key_schedule, 16641),
+            Err(TlsError::RecordOverflow)
+        ));
+    }
+
+    #[test]
+    fn a_record_above_the_max_fragment_length_is_refused() {
+        let mut key_schedule = KeySchedule::<Aes128GcmSha256>::new();
+        key_schedule
+            .read_state()
+            .set_max_fragment_length(Some(MaxFragmentLength::Bits10));
+        assert!(matches!(
+            read_header_only(&mut key_schedule, 1024 + 256),
+            Err(TlsError::WouldBlock)
+        ));
+        assert!(matches!(
+            read_header_only(&mut key_schedule, 1024 + 257),
             Err(TlsError::RecordOverflow)
         ));
     }

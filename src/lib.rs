@@ -110,6 +110,8 @@ pub enum TlsError {
     MissingHandshake,
     MissingPsk,
     MissingServerName,
+    /// The server did not accept the maximum fragment length the client asked for.
+    MaxFragmentLengthNotAccepted,
     HandshakeAborted(alert::AlertLevel, alert::AlertDescription),
     AbortHandshake(alert::AlertLevel, alert::AlertDescription),
     IoError,

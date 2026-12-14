@@ -1,3 +1,4 @@
+use crate::config::MaxFragmentLength;
 use crate::crypto::{ByteArray, Hkdf, NONCE_LEN, TlsAead, TlsHash, TlsHmac};
 use crate::handshake::binder::PskBinder;
 use crate::handshake::finished::Finished;
@@ -239,6 +240,7 @@ where
             server_state: ReadKeySchedule {
                 state: KeyScheduleState::new(),
                 transcript_hash: CipherSuite::Hash::new(),
+                max_fragment_length: None,
             },
             #[cfg(feature = "exporter")]
             exporter_master: None,
@@ -427,6 +429,8 @@ where
 {
     state: KeyScheduleState<CipherSuite>,
     transcript_hash: CipherSuite::Hash,
+    /// The maximum fragment length the `ClientHello` asked for.
+    max_fragment_length: Option<MaxFragmentLength>,
 }
 
 impl<CipherSuite> ReadKeySchedule<CipherSuite>
@@ -435,6 +439,23 @@ where
 {
     pub(crate) fn increment_counter(&mut self) {
         self.state.increment_counter();
+    }
+
+    pub(crate) fn set_max_fragment_length(&mut self, length: Option<MaxFragmentLength>) {
+        self.max_fragment_length = length;
+    }
+
+    pub(crate) fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.max_fragment_length
+    }
+
+    /// The largest `length` of a record from the server: a protected record is up to 256 bytes
+    /// longer than its plaintext fragment (RFC 8446, section 5.2).
+    pub(crate) fn max_record_len(&self) -> usize {
+        let fragment = self
+            .max_fragment_length
+            .map_or(1 << 14, MaxFragmentLength::fragment_len);
+        fragment + 256
     }
 
     pub(crate) fn transcript_hash(&mut self) -> &mut CipherSuite::Hash {

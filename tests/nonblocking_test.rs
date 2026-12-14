@@ -433,6 +433,28 @@ fn test_nonblocking_client_cert() {
     buf.try_transmit(&mut stream);
 }
 
+/// The rustls test server does not know `max_fragment_length`, so it does not accept it.
+#[test]
+fn test_nonblocking_max_fragment_length_not_accepted() {
+    use embedded_tls::nonblocking::*;
+
+    let addr = setup();
+    let mut stream = TcpStream::connect(addr).expect("error connecting to server");
+    let mut buf = Buffer::new();
+    let config = TlsConfig::new()
+        .with_server_name("localhost")
+        .with_max_fragment_length(MaxFragmentLength::Bits12);
+    let mut context = TlsContext::new(&config, InsecureNoVerify);
+    let mut tls: TlsConnection<Aes128GcmSha256> = TlsConnection::new();
+    let result = buf.retry_blocking(&mut tls, &mut stream, |tls, workbuf| {
+        tls.continue_open(&mut context, workbuf)
+    });
+    assert!(
+        matches!(result, Err(TlsError::MaxFragmentLengthNotAccepted)),
+        "{result:?}"
+    );
+}
+
 /// Records injected into the TCP stream by someone without the keys are refused, not taken as
 /// the server's: a `close_notify`, and a NewSessionTicket after the handshake.
 #[test]

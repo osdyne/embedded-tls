@@ -521,6 +521,9 @@ where
 {
     key_schedule.initialize_early_secret(config.psk.as_ref().map(|p| p.0))?;
     handshake.psk_identities = config.psk.as_ref().map_or(0, |p| p.1.len());
+    key_schedule
+        .read_state()
+        .set_max_fragment_length(config.max_fragment_length);
     let (write_key_schedule, read_key_schedule) = key_schedule.as_split();
     let client_hello = ClientRecord::client_hello(config)?;
     let slice = tx_buf.write_record(&client_hello, write_key_schedule, Some(read_key_schedule))?;
@@ -593,7 +596,30 @@ where
         match record {
             ServerRecord::Handshake(server_handshake) => {
                 match server_handshake {
-                    ServerHandshake::EncryptedExtensions(_) => {}
+                    ServerHandshake::EncryptedExtensions(extensions) => {
+                        let asked = key_schedule.max_fragment_length();
+                        match (asked, extensions.max_fragment_length) {
+                            (asked, accepted) if asked == accepted => {}
+                            (Some(_), None) => {
+                                warn!("The server did not accept the maximum fragment length");
+                                return Err(TlsError::MaxFragmentLengthNotAccepted);
+                            }
+                            // RFC 6066, section 4.
+                            (Some(_), Some(_)) => {
+                                return Err(TlsError::AbortHandshake(
+                                    AlertLevel::Fatal,
+                                    AlertDescription::IllegalParameter,
+                                ));
+                            }
+                            // RFC 8446, section 4.2.
+                            (None, _) => {
+                                return Err(TlsError::AbortHandshake(
+                                    AlertLevel::Fatal,
+                                    AlertDescription::UnsupportedExtension,
+                                ));
+                            }
+                        }
+                    }
                     ServerHandshake::Certificate(certificate) => {
                         if handshake.server_auth != ServerAuth::None {
                             return Err(TlsError::InvalidHandshake);
@@ -776,7 +802,7 @@ where
 mod tests {
     use super::*;
     use crate::change_cipher_spec::ChangeCipherSpec;
-    use crate::config::{Aes128GcmSha256, InsecureNoVerify};
+    use crate::config::{Aes128GcmSha256, InsecureNoVerify, MaxFragmentLength, TlsConfig};
     use crate::handshake::HandshakeType;
     #[cfg(not(any(feature = "x25519", feature = "mlkem")))]
     use crate::handshake::server_hello::ServerHello;
@@ -902,6 +928,97 @@ mod tests {
         let mut body = std::vec![0x04, 0x03, 0x00, 64];
         body.extend_from_slice(&[1; 64]);
         handshake_message(key_schedule, HandshakeType::CertificateVerify, &body)
+    }
+
+    /// `EncryptedExtensions` in which the server accepts the maximum fragment length `accepted`,
+    /// given as its code on the wire.
+    fn encrypted_extensions(
+        key_schedule: &mut KeySchedule<Suite>,
+        accepted: Option<u8>,
+    ) -> ServerRecord<'static, Suite> {
+        let body: &[u8] = match &accepted {
+            Some(code) => &[0x00, 0x05, 0x00, 0x01, 0x00, 0x01, *code],
+            None => &[0x00, 0x00],
+        };
+        handshake_message(key_schedule, HandshakeType::EncryptedExtensions, body)
+    }
+
+    fn process_encrypted_extensions(
+        asked: Option<MaxFragmentLength>,
+        accepted: Option<u8>,
+    ) -> Result<State, TlsError> {
+        let (mut handshake, mut key_schedule) = after_server_hello();
+        key_schedule.read_state().set_max_fragment_length(asked);
+        let record = encrypted_extensions(&mut key_schedule, accepted);
+        process_server_verify(
+            &mut handshake,
+            &mut key_schedule,
+            &mut InsecureNoVerify,
+            record,
+        )
+    }
+
+    #[test]
+    fn the_max_fragment_length_the_client_asked_for_is_accepted() {
+        let result = process_encrypted_extensions(Some(MaxFragmentLength::Bits10), Some(2));
+        assert!(matches!(result, Ok(State::ServerVerify)), "{result:?}");
+        let result = process_encrypted_extensions(None, None);
+        assert!(matches!(result, Ok(State::ServerVerify)), "{result:?}");
+    }
+
+    #[test]
+    fn a_server_that_does_not_accept_the_max_fragment_length_is_refused() {
+        let result = process_encrypted_extensions(Some(MaxFragmentLength::Bits10), None);
+        assert!(
+            matches!(result, Err(TlsError::MaxFragmentLengthNotAccepted)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn another_max_fragment_length_than_the_client_asked_for_is_refused() {
+        let result = process_encrypted_extensions(Some(MaxFragmentLength::Bits10), Some(1));
+        assert!(
+            matches!(
+                result,
+                Err(TlsError::AbortHandshake(
+                    AlertLevel::Fatal,
+                    AlertDescription::IllegalParameter
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_max_fragment_length_the_client_did_not_ask_for_is_refused() {
+        let result = process_encrypted_extensions(None, Some(2));
+        assert!(
+            matches!(
+                result,
+                Err(TlsError::AbortHandshake(
+                    AlertLevel::Fatal,
+                    AlertDescription::UnsupportedExtension
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn the_client_hello_sets_the_record_size_limit() {
+        let mut key_schedule = KeySchedule::<Suite>::new();
+        assert_eq!(key_schedule.read_state().max_record_len(), 16384 + 256);
+        let config = TlsConfig::new().with_max_fragment_length(MaxFragmentLength::Bits11);
+        let mut buffer = [0; 1024];
+        client_hello(
+            &mut key_schedule,
+            &config,
+            &mut WriteBuffer::new(&mut buffer),
+            &mut Handshake::new(),
+        )
+        .unwrap();
+        assert_eq!(key_schedule.read_state().max_record_len(), 2048 + 256);
     }
 
     #[test]

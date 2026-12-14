@@ -25,6 +25,17 @@ pub enum MaxFragmentLength {
 }
 
 impl MaxFragmentLength {
+    /// The largest plaintext fragment of a record, in bytes.
+    #[must_use]
+    pub const fn fragment_len(self) -> usize {
+        match self {
+            Self::Bits9 => 512,
+            Self::Bits10 => 1024,
+            Self::Bits11 => 2048,
+            Self::Bits12 => 4096,
+        }
+    }
+
     pub fn parse(buf: &mut ParseBuffer) -> Result<Self, ParseError> {
         match buf.read_u8()? {
             1 => Ok(Self::Bits9),

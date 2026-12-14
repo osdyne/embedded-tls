@@ -483,9 +483,18 @@ impl<'a> TlsConfig<'a> {
     /// Configures the maximum plaintext fragment size.
     ///
     /// This option may help reduce memory size, as smaller fragment lengths require smaller
-    /// read/write buffers. Note that embedded-tls does not currently use this option to fragment
-    /// writes. Note that the buffers need to include some overhead over the configured fragment
-    /// length.
+    /// read/write buffers. Note that the buffers need to include some overhead over the
+    /// configured fragment length.
+    ///
+    /// The server has to accept the length, or the handshake fails with
+    /// [`TlsError::MaxFragmentLengthNotAccepted`](crate::TlsError::MaxFragmentLengthNotAccepted).
+    /// From the first record on, a record from the server that is more than 256 bytes longer
+    /// is refused with [`TlsError::RecordOverflow`](crate::TlsError::RecordOverflow).
+    ///
+    /// The length binds the client as well, and embedded-tls does not use this option to
+    /// fragment writes. A record takes at most the write buffer's size less
+    /// [`TLS_RECORD_OVERHEAD`] and the 5-byte record header, and a handshake message is sent in
+    /// one record.
     ///
     /// From [RFC 6066, Section 4.  Maximum Fragment Length Negotiation](https://www.rfc-editor.org/rfc/rfc6066#page-8):
     ///
