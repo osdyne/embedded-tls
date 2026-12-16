@@ -524,6 +524,7 @@ where
     key_schedule
         .read_state()
         .set_max_fragment_length(config.max_fragment_length);
+    tx_buf.set_max_fragment_length(config.max_fragment_length);
     let (write_key_schedule, read_key_schedule) = key_schedule.as_split();
     let client_hello = ClientRecord::client_hello(config)?;
     let slice = tx_buf.write_record(&client_hello, write_key_schedule, Some(read_key_schedule))?;
@@ -806,7 +807,8 @@ mod tests {
     use crate::handshake::HandshakeType;
     #[cfg(not(any(feature = "x25519", feature = "mlkem")))]
     use crate::handshake::server_hello::ServerHello;
-    use crate::record::RecordHeader;
+    use crate::record::{ClientRecordHeader, RecordHeader};
+    use crate::write_buffer::WriteBufferInfo;
 
     type Suite = Aes128GcmSha256;
 
@@ -1019,6 +1021,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(key_schedule.read_state().max_record_len(), 2048 + 256);
+    }
+
+    #[test]
+    fn the_client_hello_sets_the_fragment_limit_of_written_records() {
+        let mut key_schedule = KeySchedule::<Suite>::new();
+        let config = TlsConfig::new().with_max_fragment_length(MaxFragmentLength::Bits11);
+        let mut buffer = [0; 4096];
+        let mut tx_buf = WriteBuffer::from_info(&mut buffer, WriteBufferInfo::empty());
+        client_hello(
+            &mut key_schedule,
+            &config,
+            &mut tx_buf,
+            &mut Handshake::new(),
+        )
+        .unwrap();
+        tx_buf
+            .start_record(ClientRecordHeader::ApplicationData)
+            .unwrap();
+        assert_eq!(tx_buf.append(&[0; 3000]), 2048);
     }
 
     #[test]

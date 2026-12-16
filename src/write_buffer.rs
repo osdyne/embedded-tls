@@ -1,12 +1,15 @@
 use crate::{
     TlsError,
     buffer::CryptoBuffer,
-    config::{TLS_RECORD_OVERHEAD, TlsCipherSuite},
+    config::{MaxFragmentLength, TLS_RECORD_OVERHEAD, TlsCipherSuite},
     connection::encrypt,
     crypto::TAG_LEN,
     key_schedule::{ReadKeySchedule, WriteKeySchedule},
     record::{ClientRecord, ClientRecordHeader},
 };
+
+/// The length of a record header.
+const HEADER_SIZE: usize = 5;
 
 pub struct WriteBufferInfo {
     /// Current write position, relative to `record_offset`.
@@ -23,6 +26,9 @@ pub struct WriteBufferInfo {
     /// transport themselves.
     transport_unflushed: bool,
     nonblocking: bool,
+    /// The most plaintext one record carries: 2^14 bytes (RFC 8446, section 5.1), or the maximum
+    /// fragment length the client asked for (RFC 6066, section 4).
+    max_fragment_len: usize,
 }
 
 impl WriteBufferInfo {
@@ -34,6 +40,7 @@ impl WriteBufferInfo {
             current_header: None,
             transport_unflushed: false,
             nonblocking: true,
+            max_fragment_len: 1 << 14,
         }
     }
 
@@ -116,6 +123,10 @@ impl<'a> WriteBuffer<'a> {
         self.info.transport_unflushed = false;
     }
 
+    pub(crate) fn set_max_fragment_length(&mut self, length: Option<MaxFragmentLength>) {
+        self.info.max_fragment_len = length.map_or(1 << 14, MaxFragmentLength::fragment_len);
+    }
+
     pub(crate) fn reborrow(&self) -> WriteBufferBorrow<'_> {
         WriteBufferBorrow {
             buffer: self.buffer,
@@ -195,8 +206,15 @@ impl<'a> WriteBufferBorrow<'a> {
 
     pub fn space(&self) -> usize {
         // `start_record` needs only `TLS_RECORD_OVERHEAD` free, and the header takes part of it.
-        self.max_block_size()
-            .saturating_sub(self.info.record_offset + self.info.pos)
+        let free = self
+            .max_block_size()
+            .saturating_sub(self.info.record_offset + self.info.pos);
+        let fragment = if self.is_open() {
+            self.info.pos.saturating_sub(HEADER_SIZE)
+        } else {
+            0
+        };
+        usize::min(free, self.info.max_fragment_len.saturating_sub(fragment))
     }
 
     pub fn contains(&self, header: ClientRecordHeader) -> bool {
@@ -346,8 +364,6 @@ fn seal_record<CipherSuite>(
 where
     CipherSuite: TlsCipherSuite,
 {
-    const HEADER_SIZE: usize = 5;
-
     // Verify invariant.
     assert!(buffer.len() >= info.record_offset + info.pos);
 
@@ -450,7 +466,7 @@ mod nonblocking_test {
     use super::{WriteBuffer, WriteBufferInfo};
     use crate::Aes128GcmSha256;
     use crate::TlsError;
-    use crate::config::TLS_RECORD_OVERHEAD;
+    use crate::config::{MaxFragmentLength, TLS_RECORD_OVERHEAD};
     use crate::handshake::ClientHandshake;
     use crate::handshake::certificate::{CertificateEntryRef, CertificateRef};
     use crate::key_schedule::KeySchedule;
@@ -597,6 +613,67 @@ mod nonblocking_test {
             let result = wb.close_record(key_schedule.write_state());
             assert!(result.is_ok(), "{free}: {result:?}");
         }
+    }
+
+    /// The plaintext `wb` takes into a new application data record from a long write, and the
+    /// length of that record once sealed: 22 bytes more, for the header, the content type and the
+    /// tag.
+    fn fill_one_record(
+        wb: &mut WriteBuffer,
+        key_schedule: &mut KeySchedule<Aes128GcmSha256>,
+    ) -> (usize, usize) {
+        wb.start_record(ClientRecordHeader::ApplicationData)
+            .unwrap();
+        let appended = wb.append(&std::vec![0xAB; 40000]);
+        assert!(wb.is_full());
+        let len = wb.close_record(key_schedule.write_state()).unwrap().len();
+        (appended, len)
+    }
+
+    #[test]
+    fn a_record_carries_at_most_a_full_fragment() {
+        let mut key_schedule = handshake_keys();
+
+        let mut buffer = std::vec![0; 40000];
+        let mut wb = WriteBuffer::new(&mut buffer);
+        assert_eq!(
+            fill_one_record(&mut wb, &mut key_schedule),
+            (16384, 16384 + 22)
+        );
+
+        // In non-blocking mode, the next record starts behind the sealed one.
+        let mut buffer = std::vec![0; 40000];
+        let mut wb = WriteBuffer::from_info(&mut buffer, WriteBufferInfo::empty());
+        assert_eq!(
+            fill_one_record(&mut wb, &mut key_schedule),
+            (16384, 16384 + 22)
+        );
+        assert_eq!(
+            fill_one_record(&mut wb, &mut key_schedule),
+            (16384, 16384 + 22)
+        );
+        let rest = 40000 - 2 * (16384 + 22) - TLS_RECORD_OVERHEAD - 5;
+        assert_eq!(
+            fill_one_record(&mut wb, &mut key_schedule),
+            (rest, rest + 22)
+        );
+    }
+
+    #[test]
+    fn a_record_carries_at_most_the_max_fragment_length() {
+        let mut key_schedule = handshake_keys();
+        let mut buffer = std::vec![0; 40000];
+        let mut wb = WriteBuffer::from_info(&mut buffer, WriteBufferInfo::empty());
+        wb.set_max_fragment_length(Some(MaxFragmentLength::Bits10));
+        assert_eq!(
+            fill_one_record(&mut wb, &mut key_schedule),
+            (1024, 1024 + 22)
+        );
+        wb.set_max_fragment_length(None);
+        assert_eq!(
+            fill_one_record(&mut wb, &mut key_schedule),
+            (16384, 16384 + 22)
+        );
     }
 
     #[test]

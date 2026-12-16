@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In non-blocking mode, an `append` or `write` that starts a record with 128 to 132 bytes free no longer panics.
 - A record from the server that is longer than 2^14 + 256 bytes returns the new `TlsError::RecordOverflow` (RFC 8446 section 5.2). In non-blocking mode the reader waited for the rest of such a record, which never arrives when the receive buffer is smaller.
 - `TlsConfig::with_max_fragment_length` is enforced. The handshake fails with the new `TlsError::MaxFragmentLengthNotAccepted` unless the server accepts the length, and a record from the server that is more than 256 bytes longer returns `TlsError::RecordOverflow`. The server's answer was ignored before. Added `MaxFragmentLength::fragment_len`.
+- A record the client writes carries at most 2^14 bytes of plaintext (RFC 8446 section 5.1), or the length set with `TlsConfig::with_max_fragment_length` (RFC 6066 section 4). A write buffer longer than 2^14 + `TLS_RECORD_OVERHEAD` + 5 bytes put more into one record, which the server refuses with record_overflow, and the maximum fragment length was not applied to written records.
 
 ## 0.19.0 - 2026-06-01
 
